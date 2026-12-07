@@ -79,6 +79,144 @@ GW1_API_KEY=sk-ant-...
 > говорит на Anthropic API — `anthropic`; если на OpenAI API — `openai`.
 > Клиенты при этом могут пользоваться обоими входами прокси независимо от протокола апстрима.
 
+## Первое развертывание на сервере
+
+Полный путь от чистого Ubuntu 24.04 до работающего шлюза с автозапуском.
+Если запускаете локально на своей машине — это шаги 3–6, путь можно оставить
+текущий (`/home/user/Desktop/Src/LLMProxy`).
+
+### 1. Подготовка сервера
+
+```bash
+ssh <user>@<server>
+sudo apt-get update
+sudo apt-get install -y docker.io docker-buildx rsync
+
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"     # затем перелогиниться: newgrp docker или новый ssh
+```
+
+`docker compose` v2 отдельно ставить не нужно: `scripts/install.sh` поставит его
+через apt или пользовательским плагином в `~/.docker/cli-plugins`.
+
+### 2. Скопировать проект
+
+С машины, где лежит репозиторий. `.env` и `backups/` не переносим — на сервере
+должны быть свои секреты и своя история бэкапов:
+
+```bash
+rsync -av --exclude '.env' --exclude 'backups' --exclude 'legacy' \
+  /home/user/Desktop/Src/LLMProxy/ <user>@<server>:/opt/llmproxy/
+```
+
+Без `rsync` на сервере: `tar -czf - --exclude=.env --exclude=backups . | ssh <user>@<server> 'mkdir -p /opt/llmproxy && tar -xzf - -C /opt/llmproxy'`.
+
+### 3. Проверить Docker и поставить compose
+
+```bash
+cd /opt/llmproxy
+./scripts/install.sh
+docker info >/dev/null && echo 'docker ok'
+```
+
+### 4. Мастер настройки
+
+```bash
+./scripts/setup.sh
+```
+
+Что спросит (Enter — значение по умолчанию, секреты вводятся без эха):
+
+- порт `4000` (наружу не публикуется, см. шаг 7);
+- TTL кэша `3600` секунд;
+- тег образа: `main-stable` (плавающий) или закреплённая версия;
+- сгенерировать мастер-ключ, пароль `/ui`, пароли Postgres/Redis — ответ `y`/Enter;
+- шлюз №1: `GW1_NAME` (имя модели для клиентов), протокол (`anthropic`/`openai`),
+  `GW1_BASE_URL` вашего Claude Gateway, `GW1_API_KEY`, имя модели у провайдера,
+  приоритет `1`.
+
+Мастер запишет `.env` (chmod 600), поднимет стек, зальёт модель, перезапустит
+роутер (чтобы подхватился `order`) и прогонит смоук-тесты. Ожидаемый финал — блок
+«Готово» с URL, логином и мастер-ключом и все проверки OK (virtual key — `SKIP`,
+если не задан `VERIFY_VIRTUAL_KEY`). Первый старт занимает 1–3 минуты: LiteLLM
+выполняет миграции БД.
+
+Если реального шлюза под рукой нет — оставьте `BASE_URL`/`API_KEY` пустыми:
+модели зальются позже повторным `./scripts/setup.sh` или `./scripts/seed_models.sh`.
+
+### 5. Проверить, что поднялось
+
+```bash
+docker compose ps                # litellm/db/redis — все healthy
+./scripts/models.sh              # модели из БД
+./scripts/verify.sh              # входы, кэш, стриминг — 0 FAIL
+curl -s http://127.0.0.1:4000/health/liveliness
+```
+
+### 6. Открыть админку и выдать ключ
+
+На своём компьютере: `ssh -L 4000:127.0.0.1:4000 <user>@<server>`, затем
+<http://127.0.0.1:4000/ui> (логин/пароль печатает мастер; посмотреть снова —
+`grep -E '^UI_' /opt/llmproxy/.env`).
+
+Дальше `/ui` → **Virtual Keys → Create Key**: выберите разрешённые модели, задайте
+бюджет и лимиты. Клиент использует выданный `sk-...`, а не мастер-ключ.
+
+### 7. Доступ снаружи (по желанию)
+
+По умолчанию порт слушает только `127.0.0.1`, для работы через SSH-туннель больше
+ничего не нужно. Если нужен прямой доступ — ставьте reverse proxy с TLS (Caddy/nginx)
+на тот же хост и не публикуйте 4000 напрямую:
+
+```bash
+sudo ufw default deny incoming
+sudo ufw allow OpenSSH
+sudo ufw allow 443/tcp
+sudo ufw enable
+```
+
+### 8. Автозапуск после перезагрузки
+
+```bash
+sudo cp deploy/llmproxy.service /etc/systemd/system/llmproxy.service
+sudo sed -i -e "s|^User=.*|User=$USER|" \
+            -e "s|^Group=.*|Group=$USER|" \
+            -e "s|^WorkingDirectory=.*|WorkingDirectory=/opt/llmproxy|" \
+            /etc/systemd/system/llmproxy.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now llmproxy.service
+systemctl status llmproxy.service --no-pager
+```
+
+Юнит рассчитан на пользователя в группе `docker`; `docker compose down -v` он не
+выполняет, поэтому данные в томах переживают перезапуск.
+
+### 9. Бэкапы и сохранность секретов
+
+```bash
+./scripts/backup.sh          # дамп Postgres + .env → ./backups
+```
+
+Cron на сервере (`crontab -e`):
+
+```cron
+15 3 * * * cd /opt/llmproxy && ./scripts/backup.sh >> backups/backup.log 2>&1
+```
+
+Скопируйте `.env` в менеджер секретов: без `LITELLM_SALT_KEY` из него `api_key`
+моделей из дампа не расшифруются. `.env` и `backups/` в git не попадают.
+
+### 10. Что дальше
+
+- обновление: `./scripts/update.sh` (бэкап → pull → автооткат при сбое);
+- резервный шлюз: `./scripts/setup.sh` → шлюз №2 с `order=2`;
+- после создания своего admin-пользователя отключите bootstrap-логин
+  (`disable_env_credential_login`) — раздел «Virtual keys и безопасность».
+
+Перенос уже работающего инстанса: скопируйте `.env` **и** дамп, выполните
+`./scripts/restore.sh backups/litellm-db-...sql.gz --yes`, затем `./scripts/up.sh`.
+`LITELLM_SALT_KEY` должен совпадать с исходным, иначе ключи моделей не расшифруются.
+
 ## Веб-админка (дашборд)
 
 ```bash
@@ -347,6 +485,9 @@ systemctl status llmproxy.service
 
 Юнит вызывает `docker compose up -d` от вашего пользователя (`User=user` в файле —
 поправьте, если имя другое) и рассчитан на то, что пользователь входит в группу `docker`.
+Если проект развёрнут не в `/home/user/Desktop/Src/LLMProxy` (например на сервере в
+`/opt/llmproxy`), поправьте `WorkingDirectory`/`User`/`Group` — готовый вариант с `sed`
+и проверкой статуса есть в шаге 8 раздела «Первое развертывание на сервере».
 
 ## Проверка без реальных трат (заглушка апстрима)
 
