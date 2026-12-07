@@ -188,6 +188,11 @@ curl -s http://127.0.0.1:4000/health/liveliness
 | `0.0.0.0` | доступ из LAN и через проброс порта; `127.0.0.1` тоже работает, скрипты не ломаются |
 | `200.0.0.100` | только конкретный интерфейс; `verify.sh`/`up.sh` перестанут видеть прокси на `127.0.0.1` |
 
+```bash
+grep -q '^LLMPROXY_BIND=' .env || echo 'LLMPROXY_BIND=0.0.0.0' >> .env
+./scripts/up.sh                 # печатает «Доступ по сети: http://<LAN-IP>:4000»
+```
+
 Дальше — два варианта: (A) TLS-прокси на сервере, на роутере пробрасывается только
 443 (рекомендуется), (B) проброс 4000 напрямую в доверенной сети.
 
@@ -662,6 +667,7 @@ GW1_NAME=claude-main GW1_MODEL=claude-sonnet-4-5 GW1_PROTOCOL=anthropic \
 | Симптом | Что делать |
 |---|---|
 | `up.sh`: «стек не поднялся» | `docker compose ps`, `docker compose logs --tail 100 litellm` |
+| `curl localhost:4000` отвечает, `curl <LAN-IP>:4000` — нет | контейнер опубликован только на loopback: в `.env` `LLMPROXY_BIND=127.0.0.1` (дефолт). Поставьте `LLMPROXY_BIND=0.0.0.0` и выполните `./scripts/up.sh`; проверка — `ss -ltn \| grep 4000` должен показать `0.0.0.0:4000`, а `docker compose ps` — `0.0.0.0:4000->4000/tcp`. Это же нужно для проброса порта на роутере |
 | `/v1/models` пуст | если в `verify.sh` это `[FAIL]` — пара `GW<N>_BASE_URL`+`GW<N>_API_KEY` заполнена, а модели не залиты: `./scripts/seed_models.sh` или UI → Add Model. Если `[SKIP]` — шлюзы ещё не настраивались, это не ошибка |
 | 401 на запросы | используете мастер-ключ вместо virtual key или наоборот; для `/v1/messages` ключ передаётся как `x-api-key` или `Authorization: Bearer` |
 | 400 «model not found» | имя модели в запросе не совпадает с `/v1/models`; ключ не имеет доступа к модели |
