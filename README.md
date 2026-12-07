@@ -1,0 +1,364 @@
+# LLMProxy — Claude Gateway на LiteLLM
+
+Личный шлюз для Claude-клиентов (Claude Code, Anthropic SDK, любой OpenAI-совместимый
+клиент): один вход, несколько upstream-шлюзов, кэш ответов с TTL, веб-админка,
+статистика расходов. Всё на LiteLLM Proxy + Postgres + Redis в Docker.
+
+```
+клиенты ──► http://127.0.0.1:4000 ──► LiteLLM ──► шлюз 1 (Anthropic/OpenAI-совместимый)
+                 /v1/messages            │  └──► шлюз 2 (резерв / fallback)
+                 /v1/chat/completions    ├──► Postgres: модели, ключи, статистика
+                 /ui  (админка)          └──► Redis: кэш ответов
+```
+
+## Возможности
+
+| Что | Как |
+|---|---|
+| Anthropic-вход `POST /v1/messages` (+ `count_tokens`, стриминг) | из коробки LiteLLM |
+| OpenAI-вход `POST /v1/chat/completions` (+ стриминг) | из коробки LiteLLM |
+| Список моделей `GET /v1/models` — только разрешённые ключу | virtual keys |
+| Несколько upstream-шлюзов на одно имя модели | модели в Postgres + `router_settings.fallbacks` |
+| Кэш ответов в Redis с настраиваемым TTL, обход кэша на запрос | `litellm/config.yaml` + параметр `cache` в теле |
+| Веб-админка `/ui`: модели, ключи, пользователи, статистика, чат | LiteLLM Admin UI |
+| Учёт расходов и бюджеты на ключ/команду | spend logs в Postgres |
+| Docker Compose + скрипты для Ubuntu 24.04 | этот репозиторий |
+
+## Требования
+
+- Ubuntu 24.04 (или другой Linux с Docker), ~1 GB RAM и 3 GB диска на стек
+- Docker Engine 24+; `docker compose` v2 — если нет, `scripts/install.sh` поставит
+  (через apt или пользовательским плагином в `~/.docker/cli-plugins`, sudo не обязателен)
+- `curl`, `openssl`, `python3`, `gzip` — есть в базовой системе
+
+## Быстрый старт
+
+```bash
+cd /home/user/Desktop/Src/LLMProxy
+
+./scripts/install.sh        # проверка/установка docker compose
+./scripts/up.sh             # создаст .env со случайными секретами и поднимет стек
+
+# заполните свои шлюзы в .env (GW1_BASE_URL, GW1_API_KEY, GW1_MODEL, ...), затем:
+./scripts/seed_models.sh    # залить/обновить модели в Postgres
+./scripts/verify.sh         # смоук-тесты всех входов, кэша и стриминга
+```
+
+`up.sh` печатает URL админки, логин/пароль и мастер-ключ. Админка: <http://127.0.0.1:4000/ui>.
+
+Минимальный `.env` для одного шлюза:
+
+```dotenv
+LITELLM_MASTER_KEY=sk-...          # echo "sk-$(openssl rand -hex 32)"
+LITELLM_SALT_KEY=sk-...            # генерируется один раз, потом НЕ меняется
+POSTGRES_PASSWORD=...
+REDIS_PASSWORD=...
+CACHE_TTL=3600
+
+GW1_NAME=claude-main               # имя модели, которое видят клиенты
+GW1_MODEL=claude-sonnet-4-5        # имя модели у провайдера
+GW1_PROTOCOL=anthropic             # anthropic | openai
+GW1_BASE_URL=https://api.anthropic.com
+GW1_API_KEY=sk-ant-...
+```
+
+> `GW<N>_PROTOCOL` — это протокол **апстрима**, а не клиента. Если ваш «Claude Gateway»
+> говорит на Anthropic API — `anthropic`; если на OpenAI API — `openai`.
+> Клиенты при этом могут пользоваться обоими входами прокси независимо от протокола апстрима.
+
+## Подключение клиентов
+
+Все клиенты используют **virtual key** (создаётся в `/ui` → Virtual Keys), а не мастер-ключ.
+Мастер-ключ нужен только для админки и management API.
+
+### Claude Code
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:4000
+export ANTHROPIC_AUTH_TOKEN=sk-virtual-key        # Claude Code шлёт его как x-api-key
+export ANTHROPIC_MODEL=claude-main                # имя модели из /v1/models
+# при желании: export ANTHROPIC_SMALL_FAST_MODEL=claude-main
+claude
+```
+
+### Anthropic Python SDK
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(base_url="http://127.0.0.1:4000", api_key="sk-virtual-key")
+msg = client.messages.create(
+    model="claude-main", max_tokens=256,
+    messages=[{"role": "user", "content": "Привет"}],
+)
+print(msg.content[0].text)
+```
+
+### OpenAI Python SDK
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:4000/v1", api_key="sk-virtual-key")
+print(client.chat.completions.create(
+    model="claude-main",
+    messages=[{"role": "user", "content": "Привет"}],
+).choices[0].message.content)
+```
+
+### curl
+
+```bash
+# Anthropic-вход
+curl -sS http://127.0.0.1:4000/v1/messages \
+  -H "x-api-key: $VIRTUAL_KEY" -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-main","max_tokens":64,"messages":[{"role":"user","content":"ping"}]}'
+
+# OpenAI-вход
+curl -sS http://127.0.0.1:4000/v1/chat/completions \
+  -H "Authorization: Bearer $VIRTUAL_KEY" -H "Content-Type: application/json" \
+  -d '{"model":"claude-main","messages":[{"role":"user","content":"ping"}]}'
+```
+
+## Модели и переключение между шлюзами
+
+**Источник истины — Postgres.** Модели добавляются/редактируются в `/ui` → *Models + Endpoints*
+или скриптом `scripts/seed_models.sh`; `model_list` в `config.yaml` намеренно пуст.
+Посмотреть текущее состояние из терминала: `./scripts/models.sh`.
+
+Что где:
+
+| Задача | Где | Вступает в силу |
+|---|---|---|
+| Добавить шлюз | UI → Models + Endpoints → Add Model (или `GW<N>_*` + `seed_models.sh`) | сразу |
+| Сменить `api_base`/`api_key` (переключить шлюз) | UI → модель → Edit Settings | сразу, для новых запросов |
+| Проверить шлюз | UI → модель → Test Connection | — |
+| Удалить шлюз | UI → модель → Delete Model | сразу |
+| Цена модели для статистики | UI → Edit Settings → input/output cost per 1M tokens, либо `GW<N>_*_COST_PER_1M` | сразу |
+| Приоритет «основной/резерв» | `GW<N>_ORDER` (1 — основной, 2 — резерв) | после `docker compose restart litellm` |
+| Автоматический failover на другое имя модели | `litellm/config.yaml` → `router_settings.fallbacks` | после `docker compose restart litellm` |
+| Какие модели видит клиент | UI → Virtual Keys → models | сразу |
+| Модель недоступна клиентам, но нужна админу | оставить модель в БД, не выдавать её в ключе | — |
+
+### Failover на одном имени модели (`order`)
+
+Чтобы клиенты не меняли имя модели при переключении, заведите оба шлюза под одним
+`model_name` (например `claude-main`) — в UI *Add Model* с тем же именем, либо
+`GW1_*`/`GW2_*` с одинаковым `GW<N>_NAME` и разными `GW<N>_ORDER`.
+
+Поведение проверено на живом стеке (мёртвый апстрим + рабочая заглушка):
+
+| Ситуация | Что происходит |
+|---|---|
+| Оба деплоймента живы | трафик идёт только в группу с **меньшим** `order`; внутри группы — случайно (`simple-shuffle`) |
+| Деплоймент основного `order` упал | запрос ретраится (`num_retries: 2`) и уходит в следующий `order` — клиент получает 200, если резерв жив |
+| Основной падает повторно | после `allowed_fails: 3` деплоймент уходит в кулдаун на `cooldown_time: 30` с (ключ `deployment:<id>:cooldown` в Redis) — на это время трафик идёт сразу в резерв, без задержки на неудачную попытку |
+| Резерв тоже недоступен | клиент получает 500 с текстом ошибки апстрима |
+| Оба деплоймента с **одинаковым** `order` | это не приоритет, а балансировка: запросы делятся случайно, и ретрай может снова попасть в упавший деплоймент → часть запросов вернёт 500 |
+
+Изменение `order` у уже существующей модели (`seed_models.sh`/UI) применяется только
+после `docker compose restart litellm`; `api_base`/`api_key` начинают использоваться сразу.
+
+### Failover на другое имя модели (`fallbacks`)
+
+Если резерв заведён отдельным именем (`claude-backup`), опишите связь явно:
+
+```yaml
+router_settings:
+  num_retries: 2
+  allowed_fails: 3
+  cooldown_time: 30
+  fallbacks: [{"claude-main": ["claude-backup"]}]
+```
+
+и перезапустите прокси. При недоступности `claude-main` LiteLLM выполнит запрос к
+`claude-backup` (клиент продолжает слать `model: claude-main`).
+
+## Кэш ответов и TTL
+
+Включён в `litellm/config.yaml` (`litellm_settings.cache`) поверх Redis. Работает для
+`/v1/messages`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/embeddings`.
+
+| Что | Как |
+|---|---|
+| TTL по умолчанию | `CACHE_TTL` в `.env` (секунды) → нужен `docker compose restart litellm` |
+| Пространство ключей | `namespace: llmproxy` (префикс ключей в Redis) |
+| Обход кэша на один запрос | в теле: `"cache": {"no-cache": true}` |
+| Не отдавать из кэша, но кэшировать | `"cache": {"no-store": true}` |
+| Свой TTL на запрос | `"cache": {"ttl": 60}` |
+| Отдельный namespace на запрос | `"cache": {"namespace": "team-a"}` |
+| Проверить, что кэш жив | `POST /cache/ping` с мастер-ключом |
+| Удалить запись | `POST /cache/delete` с `{"keys": ["<x-litellm-cache-key>"]}` |
+| Понять, что ответ из кэша | заголовок `x-litellm-cache-key`, `cache_hit` в Usage-логах |
+
+Очистить весь кэш: `docker compose exec redis redis-cli -a "$REDIS_PASSWORD" --scan --pattern 'llmproxy*' | xargs -r docker compose exec -T redis redis-cli -a "$REDIS_PASSWORD" del`
+(или просто `docker compose restart redis` для непостоянного сброса).
+
+Важные ограничения кэша:
+
+- **Точное совпадение**: ключ — хэш всего тела запроса. Любое изменение диалога = промах,
+  поэтому на агентном трафике (Claude Code) попаданий почти не будет. Реальная польза —
+  повторяющиеся одинаковые запросы, тесты, ретраи.
+- **TTL только глобальный** (в `.env`) или на конкретный запрос. Настроек «свой TTL для
+  модели» в LiteLLM нет.
+- **Клиенты Claude Code и Anthropic SDK не умеют** передавать объект `cache` — для них
+  всегда действует `CACHE_TTL`.
+- Кэш хранит ответ целиком; на стриминговых запросах LiteLLM отдаёт сохранённый ответ
+  из кэша (смоук-тест `verify.sh` это проверяет).
+
+## Статистика, расходы и бюджеты
+
+- UI → *Usage* / *Spend Logs*: запросы по моделям и ключам, токены, стоимость, `cache_hit`.
+- API: `GET /spend/logs`, `GET /global/spend/report`, `GET /key/info` (с мастер-ключом).
+- Стоимость считается по прайсу LiteLLM. Если модель/шлюз там неизвестен или у вас
+  особые цены — задайте `input_cost_per_token` / `output_cost_per_token` в модели
+  (UI → Edit Settings → cost per 1M tokens, или `GW<N>_INPUT_COST_PER_1M`/`GW<N>_OUTPUT_COST_PER_1M`).
+  Без цен статистика покажет токены и запросы, но нулевую стоимость.
+
+Бюджеты (уже реализованы в LiteLLM, включаются по желанию):
+
+```bash
+# лимит $5 на ключ с автопродлением раз в сутки
+curl -sS http://127.0.0.1:4000/key/generate \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' \
+  -d '{"models":["claude-main"],"max_budget":5,"budget_duration":"1d"}'
+```
+
+В UI то же самое: *Virtual Keys → Create Key → Max Budget / Budget Duration / RPM / TPM*.
+Глобальный лимит прокси — `litellm_settings.max_budget` в `config.yaml` (опционально).
+
+## Virtual keys и безопасность
+
+1. Первый вход в `/ui`: логин `UI_USERNAME` / пароль `UI_PASSWORD` из `.env`.
+2. Создайте **своего** пользователя с ролью admin (*Internal Users → Invite User*) и
+   сгенерируйте для него ключ — дальше входите под ним.
+3. После этого отключите bootstrap-логин из окружения: добавьте в `litellm/config.yaml`
+
+   ```yaml
+   general_settings:
+     disable_env_credential_login: true
+   ```
+
+   и выполните `docker compose restart litellm`.
+4. Клиентам выдавайте только **virtual keys** с ограниченным списком `models`.
+   Мастер-ключ не покидает админку/скрипты.
+5. Прокси слушает `127.0.0.1` (порт `LLMPROXY_PORT`). Для внешнего доступа ставьте
+   reverse proxy с TLS (Caddy/nginx) и не публикуйте 4000 напрямую.
+6. `.env` — `chmod 600`, не в git. `LITELLM_SALT_KEY` — часть бэкапа: без него
+   `api_key` моделей в Postgres не расшифруются.
+7. Ключи провайдеров можно хранить не в `.env`, а вводить в UI — они шифруются
+   `LITELLM_SALT_KEY` и лежат в БД.
+8. `POST /model/info` доступен с любым валидным ключом: он возвращает только модели,
+   разрешённые этому ключу. `api_key` в ответе зашифрован, но `api_base` и остальные
+   параметры видны — не храните в URL секретов и не публикуйте прокси в интернет без TLS.
+9. `GET /v1/models` отдаёт клиенту только разрешённые ему модели, а запрос к чужой
+   модели возвращает 403 `key_model_access_denied` (проверяется `verify.sh`).
+
+## Бэкап, восстановление, обновление
+
+```bash
+./scripts/backup.sh                                  # дамп Postgres + .env → ./backups
+./scripts/restore.sh backups/litellm-db-...sql.gz --yes
+```
+
+Ежедневный бэкап по cron:
+
+```cron
+15 3 * * * cd /home/user/Desktop/Src/LLMProxy && ./scripts/backup.sh >> backups/backup.log 2>&1
+```
+
+Обновление LiteLLM: закрепите версию в `.env` (`LITELLM_IMAGE_TAG=v1.80.0-stable`),
+затем
+
+```bash
+./scripts/backup.sh
+sed -i 's/^LITELLM_IMAGE_TAG=.*/LITELLM_IMAGE_TAG=<новый тег>/' .env
+docker compose pull && docker compose up -d
+./scripts/verify.sh
+```
+
+Миграции БД LiteLLM выполняет сам при старте контейнера. Откат: вернуть старый тег
+и при необходимости восстановить дамп.
+
+## Автозапуск (systemd)
+
+```bash
+sudo cp deploy/llmproxy.service /etc/systemd/system/llmproxy.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now llmproxy.service
+systemctl status llmproxy.service
+```
+
+Юнит вызывает `docker compose up -d` от вашего пользователя (`User=user` в файле —
+поправьте, если имя другое) и рассчитан на то, что пользователь входит в группу `docker`.
+
+## Проверка без реальных трат (заглушка апстрима)
+
+```bash
+python3 tests/mock_upstream.py --port 8099          # Anthropic + OpenAI, со стримингом
+
+GW1_NAME=claude-main GW1_MODEL=claude-sonnet-4-5 GW1_PROTOCOL=anthropic \
+  GW1_BASE_URL=http://host.docker.internal:8099 GW1_API_KEY=mock-key \
+  GW1_INPUT_COST_PER_1M=3 GW1_OUTPUT_COST_PER_1M=15 ./scripts/seed_models.sh
+
+./scripts/verify.sh
+```
+
+Переменные, заданные в командной строке, имеют приоритет над `.env` — поэтому заглушку
+можно подключить разово, не трогая реальные `GW1_*`. Чтобы вернуться на реальный шлюз,
+запустите `./scripts/seed_models.sh` без переопределений.
+
+Контейнер видит хост как `host.docker.internal` (проброшено в compose через
+`extra_hosts`). Так можно прогнать весь смоук-тест: оба входа, кэш, стриминг, статистику —
+не тратя денег, и только потом переключить `GW1_BASE_URL` на реальный шлюз.
+
+## Ограничения (осознанные)
+
+| Ограничение | Причина / обход |
+|---|---|
+| Кэш exact-match, на агентном трафике почти не срабатывает | так работает LiteLLM; для агентов кэш бесполезен по определению |
+| Нет per-model TTL | только глобальный `CACHE_TTL` и per-request `cache.ttl` |
+| TTL меняется не из UI | правка `.env`/`config.yaml` + `docker compose restart litellm` (несколько секунд) |
+| Админка на английском | стандартный LiteLLM UI |
+| «Кнопки Active gateway» нет | переключение = Edit Settings модели (api_base/api_key) или приоритеты/fallback |
+| Модели только в БД | после `docker compose down -v` нужен `seed_models.sh`/восстановление дампа |
+| Изменение `order` требует рестарта | роутер читает приоритеты деплойментов при старте: `docker compose restart litellm` |
+| Нет реального биллинга/платежей | в LiteLLM есть только учёт расходов и бюджеты |
+
+## Диагностика
+
+| Симптом | Что делать |
+|---|---|
+| `up.sh`: «стек не поднялся» | `docker compose ps`, `docker compose logs --tail 100 litellm` |
+| `/v1/models` пуст | не залиты модели: `./scripts/seed_models.sh` или UI → Add Model |
+| 401 на запросы | используете мастер-ключ вместо virtual key или наоборот; для `/v1/messages` ключ передаётся как `x-api-key` или `Authorization: Bearer` |
+| 400 «model not found» | имя модели в запросе не совпадает с `/v1/models`; ключ не имеет доступа к модели |
+| Кэш не срабатывает | проверьте `POST /cache/ping`; убедитесь, что тела запросов идентичны; `cache: {"no-cache": true}` отключает кэш |
+| Failover не срабатывает | у деплойментов одинаковый `order` (это балансировка, а не резерв) или `order` меняли без `docker compose restart litellm`; посмотрите ключи `deployment:*` в Redis (`docker compose exec redis redis-cli -a "$REDIS_PASSWORD" --scan --pattern 'deployment:*'`) |
+| Модели «пропали» после перезапуска | потерян том `pgdata` (например `docker compose down -v`) — восстановите из `./scripts/backup.sh` |
+| Ошибка расшифровки api_key в UI/логах | изменился `LITELLM_SALT_KEY` — верните прежнее значение из бэкапа `.env` |
+| Порт занят | поменяйте `LLMPROXY_PORT` в `.env` и `./scripts/up.sh` |
+
+## Структура репозитория
+
+```
+docker-compose.yml        стек: litellm + postgres + redis
+litellm/config.yaml       кэш, роутер/fallback, general_settings
+.env.example              шаблон окружения (копируется в .env)
+scripts/install.sh        docker compose: apt или пользовательский плагин
+scripts/up.sh             генерация .env + запуск + ожидание готовности
+scripts/seed_models.sh    идемпотентная заливка GW1..GW9 в Postgres
+scripts/models.sh         список моделей из БД в терминале
+scripts/verify.sh         13 смоук-проверок (входы, кэш, стриминг, Redis)
+scripts/backup.sh         дамп Postgres + .env, ротация
+scripts/restore.sh        восстановление из дампа
+scripts/lib.sh            общие функции скриптов
+deploy/llmproxy.service   systemd-юнит (автозапуск)
+tests/mock_upstream.py    локальная заглушка LLM для тестов
+legacy/                   прежняя кастомная реализация (не используется)
+```
+
+`legacy/` — ранняя версия прокси на FastAPI (собственный роутинг, SQLite-реестр провайдеров,
+свой кэш). Оставлена только для истории: работающий шлюз — это LiteLLM из
+`docker-compose.yml`. Код из `legacy/` не подключается и не поддерживается.

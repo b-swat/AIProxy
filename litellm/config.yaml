@@ -1,0 +1,59 @@
+# =====================================================================
+#  LiteLLM Proxy — конфигурация Claude Gateway
+#
+#  ЧТО ЗДЕСЬ: только «инфраструктурные» настройки — кэш, маршрутизация,
+#  подключение к БД/Redis.
+#
+#  ЧЕГО ЗДЕСЬ НЕТ И БЫТЬ НЕ ДОЛЖНО: моделей и шлюзов. Они хранятся в
+#  Postgres (general_settings.store_model_in_db: true) и управляются из
+#  веб-админки /ui: добавление, правка api_base/api_key, цены,
+#  удаление. Первичная заливка — scripts/seed_models.sh.
+#
+#  Изменения этого файла применяются после:
+#      docker compose restart litellm
+# =====================================================================
+
+model_list: []
+
+litellm_settings:
+  # Не падать, если клиент прислал параметр, который апстрим не знает
+  # (Claude Code и разные SDK шлют много «лишнего»).
+  drop_params: true
+
+  # ------------------------- КЭШ ОТВЕТОВ -------------------------
+  cache: true
+  cache_params:
+    type: redis
+    host: os.environ/REDIS_HOST
+    port: os.environ/REDIS_PORT
+    password: os.environ/REDIS_PASSWORD
+    # TTL по умолчанию для всех моделей и протоколов, секунды.
+    # Меняется через .env (CACHE_TTL) + docker compose restart litellm.
+    ttl: os.environ/CACHE_TTL
+    # Префикс ключей в Redis — удобно чистить кэш одного окружения.
+    namespace: llmproxy
+    # Таймаут команды к Redis, сек. Если Redis недоступен — запрос
+    # всё равно уйдёт в апстрим (кэш не должен ломать прокси).
+    socket_timeout: 5
+    # supported_call_types НЕ задаём: дефолт уже покрывает
+    # /v1/messages, /v1/chat/completions, /v1/completions, /embeddings,
+    # /v1/responses, /audio/transcriptions, /rerank.
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  # Модели живут в БД и редактируются из /ui.
+  store_model_in_db: true
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 2
+  # Порог ошибок, после которого деплоймент уходит в кулдаун.
+  allowed_fails: 3
+  cooldown_time: 30
+  timeout: 600
+  # Автоматический failover между шлюзами. Заполняется именами моделей
+  # из БД, например:
+  #   fallbacks: [{"claude-main": ["claude-backup"]}]
+  # После правки: docker compose restart litellm
+  fallbacks: []
