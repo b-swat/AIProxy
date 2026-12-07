@@ -31,6 +31,7 @@ scripts/install.sh      установка docker compose (apt или user-plugi
 scripts/setup.sh        интерактивный мастер: секреты, запуск, verify (шлюзы — по желанию)
 scripts/up.sh           генерация .env + запуск + ожидание готовности
 scripts/update.sh       обновление одной командой (бэкап, тег, автооткат)
+scripts/install_service.sh systemd-юнит: установка/удаление, system или --user
 scripts/seed_models.sh  upsert моделей из GW<N>_* через /model/new|/model/update
 scripts/models.sh       печать моделей из /model/info
 scripts/verify.sh       смоук-тесты (13 проверок)
@@ -71,6 +72,13 @@ legacy/                 архив, не трогать
   открыт, при генерации — маскируется.
 - `config.yaml` — минимальный; новые настройки добавлять с комментарием, зачем нужны.
 - Кэш: `ttl` берётся из `os.environ/CACHE_TTL`; namespace `llmproxy`.
+- `install_service.sh` не хранит собственных копий юнита: единственный источник —
+  `deploy/llmproxy.service`, скрипт подставляет `User`/`Group`/`WorkingDirectory`/путь
+  к `docker` через `sed`. Логин брать через `id -un` и `SUDO_USER` (переменная `$USER`
+  в окружении бывает «протухшей»), иначе в юнит попадёт чужое имя.
+- В user-режиме (`--user`) из юнита обязательно убирать `User=`/`Group=` (иначе
+  `status=216/GROUP`), `Requires=docker.service` и `WantedBy=multi-user.target` —
+  менять на `WantedBy=default.target`; автозапуск без входа требует `enable-linger`.
 
 ## Роутинг и failover (проверено на живом стеке)
 
@@ -121,6 +129,13 @@ printf '%s\n' '' '' '' n '' '' n '' n n y '' '' http://host.docker.internal:8099
 --skip-verify` (образ уже локально) и заведомо битым тегом
 `./scripts/update.sh --tag v0.0.0-nonexistent --no-backup` — `.env` должен остаться
 неизменным.
+
+Установка сервиса проверяется без root: `--dry-run` печатает юнит и команды,
+`--user` ставит живой юнит в `~/.config/systemd/user`, после чего
+`systemctl --user is-active llmproxy` = `active`, `verify.sh` зелёный, а
+`--uninstall --user` останавливает контейнеры (вернуть стек — `./scripts/up.sh`).
+Системный режим проверяется тем же `--dry-run` (команды должны содержать `sudo`
+только при не-root).
 
 Без реальных ключей проверять через `tests/mock_upstream.py` +
 `GW1_BASE_URL=http://host.docker.internal:8099` (см. README → «Проверка без реальных трат»).

@@ -9,14 +9,15 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 info "Проверка Docker"
+CUR_USER="$(id -un)"
 if ! command -v docker >/dev/null 2>&1; then
-  cat >&2 <<'EOF'
+  cat >&2 <<EOF
 Docker не установлен. Выполните от пользователя с sudo:
 
   sudo apt-get update
   sudo apt-get install -y docker.io docker-buildx
   sudo systemctl enable --now docker
-  sudo usermod -aG docker "$USER"   # затем перелогиниться
+  sudo usermod -aG docker "${CUR_USER}"   # затем перелогиниться
 
 После этого запустите ./scripts/install.sh снова.
 EOF
@@ -25,10 +26,10 @@ fi
 docker --version
 
 if ! docker info >/dev/null 2>&1; then
-  if id -nG "$USER" | tr ' ' '\n' | grep -qx docker; then
+  if id -nG "$CUR_USER" | tr ' ' '\n' | grep -qx docker; then
     die "Docker daemon недоступен. Проверьте: sudo systemctl start docker"
   fi
-  die "нет доступа к Docker daemon. Выполните: sudo usermod -aG docker $USER и перелогиньтесь"
+  die "нет доступа к Docker daemon. Выполните: sudo usermod -aG docker ${CUR_USER} и перелогиньтесь"
 fi
 info "Docker daemon доступен"
 

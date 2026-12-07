@@ -183,18 +183,19 @@ sudo ufw enable
 ### 8. Автозапуск после перезагрузки
 
 ```bash
-sudo cp deploy/llmproxy.service /etc/systemd/system/llmproxy.service
-sudo sed -i -e "s|^User=.*|User=$USER|" \
-            -e "s|^Group=.*|Group=$USER|" \
-            -e "s|^WorkingDirectory=.*|WorkingDirectory=/opt/llmproxy|" \
-            /etc/systemd/system/llmproxy.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now llmproxy.service
+./scripts/install_service.sh                 # спросит sudo-пароль
 systemctl status llmproxy.service --no-pager
 ```
 
-Юнит рассчитан на пользователя в группе `docker`; `docker compose down -v` он не
-выполняет, поэтому данные в томах переживают перезапуск.
+Скрипт сам подставляет в `deploy/llmproxy.service` текущего пользователя, каталог
+проекта и путь к `docker`, кладёт юнит в `/etc/systemd/system`, включает автозапуск,
+запускает сервис и ждёт готовности прокси. Без прав root: `--user` (юнит в
+`~/.config/systemd/user`, автозапуск — только после входа, см. подсказку про
+`loginctl enable-linger`). Юнит выполняет `docker compose up -d` без `-v`, поэтому
+данные в томах переживают перезапуск.
+
+Удалить сервис (контейнеры остановятся, тома сохранятся):
+`./scripts/install_service.sh --uninstall`.
 
 ### 9. Бэкапы и сохранность секретов
 
@@ -214,6 +215,7 @@ Cron на сервере (`crontab -e`):
 ### 10. Что дальше
 
 - обновление: `./scripts/update.sh` (бэкап → pull → автооткат при сбое);
+- автозапуск после перезагрузки: `./scripts/install_service.sh` (шаг 8);
 - резервный шлюз: `./scripts/setup.sh` → шлюз №2 с `order=2`;
 - после создания своего admin-пользователя отключите bootstrap-логин
   (`disable_env_credential_login`) — раздел «Virtual keys и безопасность».
@@ -482,17 +484,41 @@ backups/litellm-db-...sql.gz --yes`.
 ## Автозапуск (systemd)
 
 ```bash
-sudo cp deploy/llmproxy.service /etc/systemd/system/llmproxy.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now llmproxy.service
-systemctl status llmproxy.service
+./scripts/install_service.sh              # системный юнит + запуск (нужен sudo)
+./scripts/install_service.sh --user       # юнит в ~/.config/systemd/user, без sudo
+./scripts/install_service.sh --no-start   # установить и включить, но не запускать
+./scripts/install_service.sh --dry-run    # показать юнит и команды, ничего не менять
+./scripts/install_service.sh --uninstall  # остановить и удалить юнит (--user для user-режима)
 ```
 
-Юнит вызывает `docker compose up -d` от вашего пользователя (`User=user` в файле —
-поправьте, если имя другое) и рассчитан на то, что пользователь входит в группу `docker`.
-Если проект развёрнут не в `/home/user/Desktop/Src/LLMProxy` (например на сервере в
-`/opt/llmproxy`), поправьте `WorkingDirectory`/`User`/`Group` — готовый вариант с `sed`
-и проверкой статуса есть в шаге 8 раздела «Первое развертывание на сервере».
+Скрипт собирает юнит из `deploy/llmproxy.service`, подставляя текущего пользователя
+(под `sudo` — пользователя, который вызвал sudo), каталог проекта и реальный путь к
+`docker`. Поэтому сервис работает и из `/opt/llmproxy`, и из домашнего каталога — без
+ручной правки `User`/`WorkingDirectory`. После установки: `daemon-reload`, `enable`,
+`restart` и ожидание `/health/liveliness` (обычно 10–20 с, потому что `ExecStartPre`
+сначала останавливает старые контейнеры).
+
+В user-режиме юнит отличается: нет `User=`/`Group=` (user-менеджер их не принимает —
+ошибка `216/GROUP`), `WantedBy=default.target`, без `Requires=docker.service`.
+Автозапуск без входа пользователя требует linger:
+
+```bash
+sudo loginctl enable-linger "$(id -un)"
+```
+
+Диагностика и управление:
+
+```bash
+systemctl status llmproxy                 # для --user: systemctl --user status llmproxy
+journalctl -u llmproxy -n 50 -f           # для --user: journalctl --user -u llmproxy -n 50 -f
+sudo systemctl stop llmproxy              # останавливает контейнеры (ExecStop = compose down)
+sudo systemctl start llmproxy             # снова поднимает стек
+```
+
+Пользователь, от имени которого работает сервис, должен быть в группе `docker`
+(`sudo usermod -aG docker <user>`) — скрипт предупреждает, если группы нет.
+`docker compose down -v` юнит не выполняет, поэтому данные в томах переживают
+перезапуски и переустановку сервиса.
 
 ## Проверка без реальных трат (заглушка апстрима)
 
@@ -553,6 +579,7 @@ scripts/install.sh        docker compose: apt или пользовательс�
 scripts/setup.sh          интерактивный мастер: .env, секреты, шлюзы, запуск, тесты
 scripts/up.sh             генерация .env + запуск + ожидание готовности
 scripts/update.sh         обновление одной командой: бэкап, тег, автооткат, verify
+scripts/install_service.sh установка/удаление systemd-юнита (system или --user)
 scripts/seed_models.sh    идемпотентная заливка GW1..GW9 в Postgres
 scripts/models.sh         список моделей из БД в терминале
 scripts/verify.sh         13 смоук-проверок (входы, кэш, стриминг, Redis)
