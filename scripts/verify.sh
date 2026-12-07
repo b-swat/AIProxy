@@ -75,7 +75,11 @@ for m in data.get("data", []):
     print(m.get("id"))
 ' "$tmp/body")"
   if [ -z "$models" ]; then
-    fail "/v1/models пуст — залейте шлюзы (./scripts/seed_models.sh) или добавьте модели в UI"
+    if gateways_configured; then
+      fail "/v1/models пуст, хотя GW*_BASE_URL+API_KEY заданы — залейте модели: ./scripts/seed_models.sh"
+    else
+      skip "модели не настроены: нет пары GW*_BASE_URL+API_KEY и в БД пусто — ./scripts/setup.sh или Add Model в /ui"
+    fi
   else
     pass "/v1/models: $(printf '%s' "$models" | tr '\n' ' ')"
   fi
@@ -83,8 +87,12 @@ fi
 
 if [ -z "$models" ]; then
   echo
+  if [ "$failed" -eq 0 ]; then
+    echo "== Итог: $passed OK, 0 FAIL (тесты LLM пропущены: шлюзы не настроены) =="
+    exit 0
+  fi
   echo "== Итог: $passed OK, $failed FAIL (тесты LLM пропущены: нет моделей) =="
-  [ "$failed" -eq 0 ] && exit 0 || exit 1
+  exit 1
 fi
 
 model="$(printf '%s' "$models" | head -n 1)"

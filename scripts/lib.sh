@@ -39,6 +39,27 @@ compose_available() {
   docker compose version >/dev/null 2>&1 || command -v docker-compose >/dev/null 2>&1
 }
 
+# Настроен ли хотя бы один шлюз: GW<N>_BASE_URL **и** GW<N>_API_KEY (в окружении
+# или в .env). Пустой ключ при дефолтном BASE_URL из .env.example — это ещё не
+# настройка. Нужно, чтобы отличать «ещё не настраивали» (SKIP) от «настроили, но
+# забыли залить модели» (FAIL) — см. verify.sh.
+gateways_configured() {
+  local i base key
+  for i in 1 2 3 4 5 6 7 8 9; do
+    base="GW${i}_BASE_URL"
+    key="GW${i}_API_KEY"
+    if [ -n "${!base:-}" ] && [ -n "${!key:-}" ]; then
+      return 0
+    fi
+  done
+  [ -f "$ENV_FILE" ] || return 1
+  awk -F= '
+    /^GW[1-9]_BASE_URL=.+/ { base[substr($1, 3, 1)] = 1 }
+    /^GW[1-9]_API_KEY=.+/  { key[substr($1, 3, 1)] = 1 }
+    END { for (i in base) if (i in key) exit 0; exit 1 }
+  ' "$ENV_FILE" 2>/dev/null
+}
+
 # Загружает .env в окружение процесса (значения без кавычек с пробелами
 # в .env не поддерживаются by design).
 # Переменные, уже заданные в окружении, имеют приоритет над .env — так можно

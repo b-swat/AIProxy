@@ -158,6 +158,11 @@ docker compose ps                # litellm/db/redis — все healthy
 curl -s http://127.0.0.1:4000/health/liveliness
 ```
 
+Пока шлюзы не настроены, шаг 4 печатает `[SKIP]` (а не `[FAIL]`) и итог
+`3 OK, 0 FAIL`: проверки LLM просто нечего запускать. `[FAIL]` появляется только
+если в `.env` заполнена пара `GW<N>_BASE_URL` + `GW<N>_API_KEY`, а модели не залиты
+(дефолтный `GW1_BASE_URL=https://api.anthropic.com` с пустым ключом настройкой не считается).
+
 ### 6. Открыть админку и выдать ключ
 
 На своём компьютере: `ssh -L 4000:127.0.0.1:4000 <user>@<server>`, затем
@@ -657,7 +662,7 @@ GW1_NAME=claude-main GW1_MODEL=claude-sonnet-4-5 GW1_PROTOCOL=anthropic \
 | Симптом | Что делать |
 |---|---|
 | `up.sh`: «стек не поднялся» | `docker compose ps`, `docker compose logs --tail 100 litellm` |
-| `/v1/models` пуст | не залиты модели: `./scripts/seed_models.sh` или UI → Add Model |
+| `/v1/models` пуст | если в `verify.sh` это `[FAIL]` — пара `GW<N>_BASE_URL`+`GW<N>_API_KEY` заполнена, а модели не залиты: `./scripts/seed_models.sh` или UI → Add Model. Если `[SKIP]` — шлюзы ещё не настраивались, это не ошибка |
 | 401 на запросы | используете мастер-ключ вместо virtual key или наоборот; для `/v1/messages` ключ передаётся как `x-api-key` или `Authorization: Bearer` |
 | 400 «model not found» | имя модели в запросе не совпадает с `/v1/models`; ключ не имеет доступа к модели |
 | Кэш не срабатывает | проверьте `POST /cache/ping`; убедитесь, что тела запросов идентичны; `cache: {"no-cache": true}` отключает кэш |
@@ -682,7 +687,7 @@ scripts/update.sh         обновление одной командой: бэ
 scripts/install_service.sh установка/удаление systemd-юнита (system или --user)
 scripts/seed_models.sh    идемпотентная заливка GW1..GW9 в Postgres
 scripts/models.sh         список моделей из БД в терминале
-scripts/verify.sh         13 смоук-проверок (входы, кэш, стриминг, Redis)
+scripts/verify.sh         13 смоук-проверок (входы, кэш, стриминг, Redis); без моделей — SKIP
 scripts/backup.sh         дамп Postgres + .env, ротация
 scripts/restore.sh        восстановление из дампа
 scripts/lib.sh            общие функции скриптов
