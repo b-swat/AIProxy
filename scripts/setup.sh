@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Интерактивный мастер настройки: ключи, пароли, порт, кэш и upstream-шлюзы.
-# Пишет значения в .env (chmod 600), поднимает стек, заливает модели и
-# прогоняет смоук-тесты. Можно запускать повторно — текущие значения
-# предлагаются как значения по умолчанию.
+# Интерактивный мастер настройки: порт, кэш, ключи и пароли.
+# Пишет значения в .env (chmod 600), поднимает стек и прогоняет смоук-тесты.
+# Можно запускать повторно — текущие значения предлагаются как значения
+# по умолчанию. Шлюзы (upstream) спрашиваются отдельно и по умолчанию
+# пропускаются: Enter — настроить позже в /ui или повторным запуском.
 #
-#   ./scripts/setup.sh          # интерактивно
-#   ./scripts/setup.sh --yes    # без вопросов: принять текущие/сгенерировать
-#                               # отсутствующие секреты, шлюзы не менять
+#   ./scripts/setup.sh          # интерактивно (Enter на шлюзах — пропустить)
+#   ./scripts/setup.sh --yes    # без вопросов: текущие/сгенерированные секреты,
+#                               # шлюзы не трогать
 #
 # Только для локального/доверенного терминала: ввод ключей не эхоится,
 # но .env после записи содержит их в открытом виде.
@@ -15,7 +16,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 usage() {
-  sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 AUTO=0
@@ -168,14 +169,15 @@ ui_user="${ui_user:-admin}"
 ui_pass="$(cur UI_PASSWORD)"
 if is_placeholder "$ui_pass"; then
   ui_pass="$(gen_pass)"
-  info "Пароль /ui сгенерирован: $(mask "$ui_pass")"
+  info "Пароль /ui сгенерирован: $ui_pass"
 elif ask_yn "Сгенерировать новый пароль /ui? Старый перестанет работать" n; then
   ui_pass="$(gen_pass)"
-  info "Пароль /ui сгенерирован: $(mask "$ui_pass")"
+  info "Пароль /ui сгенерирован: $ui_pass"
 else
   ui_pass="$(ask_secret "Пароль /ui" "$ui_pass")"
 fi
 [ ${#ui_pass} -ge 8 ] || die "пароль /ui должен быть не короче 8 символов (Enter — оставить текущий, 'y' — сгенерировать)"
+info "Логин/пароль админки: ${ui_user} / ${ui_pass}  (сохранены в $ENV_FILE: UI_USERNAME, UI_PASSWORD)"
 
 db_models="$(model_count)"
 db_models="${db_models:-0}"
@@ -210,53 +212,62 @@ fi
 
 # ------------------------------------------------------------ 3. шлюзы
 section "Шаг 3/4. Шлюзы (upstream)"
-echo "Пустой BASE_URL или API_KEY — шлюз пропускается seed_models.sh." >&2
+
+configure_gateways=0
+if [ "$AUTO" -eq 1 ]; then
+  echo "Режим --yes: шлюзы в .env не меняются (настроить: ./scripts/setup.sh или /ui)." >&2
+elif ask_yn "Настроить шлюзы (upstream) сейчас? (Enter — пропустить, настрою позже в /ui)" n; then
+  configure_gateways=1
+fi
 
 declare -A GW
 gw_total=0
-n=1
-while [ "$n" -le 9 ]; do
-  name_cur="$(cur "GW${n}_NAME")"
-  url_cur="$(cur "GW${n}_BASE_URL")"
-  key_cur="$(cur "GW${n}_API_KEY")"
-  model_cur="$(cur "GW${n}_MODEL")"
-  proto_cur="$(cur "GW${n}_PROTOCOL")"
-  order_cur="$(cur "GW${n}_ORDER")"
-  in_cur="$(cur "GW${n}_INPUT_COST_PER_1M")"
-  out_cur="$(cur "GW${n}_OUTPUT_COST_PER_1M")"
+if [ "$configure_gateways" -eq 1 ]; then
+  echo "Пустой BASE_URL или API_KEY — шлюз пропускается seed_models.sh." >&2
 
-  # второй и далее шлюзы настраиваются только по желанию
-  if [ "$n" -gt 1 ]; then
-    if [ "$AUTO" -eq 1 ]; then break; fi
-    if [ -z "$url_cur$key_cur$name_cur" ] || [ -z "$key_cur" ]; then
-      if ! ask_yn "Настроить шлюз №$n (резерв/дополнительный)?" n; then break; fi
+  n=1
+  while [ "$n" -le 9 ]; do
+    name_cur="$(cur "GW${n}_NAME")"
+    url_cur="$(cur "GW${n}_BASE_URL")"
+    key_cur="$(cur "GW${n}_API_KEY")"
+    model_cur="$(cur "GW${n}_MODEL")"
+    proto_cur="$(cur "GW${n}_PROTOCOL")"
+    order_cur="$(cur "GW${n}_ORDER")"
+    in_cur="$(cur "GW${n}_INPUT_COST_PER_1M")"
+    out_cur="$(cur "GW${n}_OUTPUT_COST_PER_1M")"
+
+    # второй и далее шлюзы настраиваются только по желанию
+    if [ "$n" -gt 1 ]; then
+      if [ -z "$url_cur$key_cur$name_cur" ] || [ -z "$key_cur" ]; then
+        if ! ask_yn "Настроить шлюз №$n (резерв/дополнительный)?" n; then break; fi
+      fi
     fi
-  fi
 
-  echo >&2
-  printf -- '-- шлюз №%s --\n' "$n" >&2
-  default_name="claude-main"
-  [ "$n" -gt 1 ] && default_name="claude-backup$([ "$n" -gt 2 ] && printf -- '-%s' "$n")"
+    echo >&2
+    printf -- '-- шлюз №%s --\n' "$n" >&2
+    default_name="claude-main"
+    [ "$n" -gt 1 ] && default_name="claude-backup$([ "$n" -gt 2 ] && printf -- '-%s' "$n")"
 
-  GW["${n}_NAME"]="$(ask "  GW${n}_NAME — имя модели для клиентов" "${name_cur:-$default_name}")"
-  GW["${n}_PROTOCOL"]="$(ask "  GW${n}_PROTOCOL (anthropic|openai)" "${proto_cur:-anthropic}")"
-  GW["${n}_BASE_URL"]="$(ask "  GW${n}_BASE_URL — адрес шлюза" "$url_cur")"
-  GW["${n}_API_KEY"]="$(ask_secret "  GW${n}_API_KEY" "$key_cur")"
-  GW["${n}_MODEL"]="$(ask "  GW${n}_MODEL — имя модели у провайдера" "${model_cur:-claude-sonnet-4-5}")"
-  GW["${n}_ORDER"]="$(ask "  GW${n}_ORDER — приоритет (1=основной, 2=резерв)" "${order_cur:-$n}")"
-  GW["${n}_INPUT_COST_PER_1M"]="$(ask "  GW${n}_INPUT_COST_PER_1M (USD, для статистики)" "${in_cur:-3}")"
-  GW["${n}_OUTPUT_COST_PER_1M"]="$(ask "  GW${n}_OUTPUT_COST_PER_1M (USD)" "${out_cur:-15}")"
+    GW["${n}_NAME"]="$(ask "  GW${n}_NAME — имя модели для клиентов" "${name_cur:-$default_name}")"
+    GW["${n}_PROTOCOL"]="$(ask "  GW${n}_PROTOCOL (anthropic|openai)" "${proto_cur:-anthropic}")"
+    GW["${n}_BASE_URL"]="$(ask "  GW${n}_BASE_URL — адрес шлюза" "$url_cur")"
+    GW["${n}_API_KEY"]="$(ask_secret "  GW${n}_API_KEY" "$key_cur")"
+    GW["${n}_MODEL"]="$(ask "  GW${n}_MODEL — имя модели у провайдера" "${model_cur:-claude-sonnet-4-5}")"
+    GW["${n}_ORDER"]="$(ask "  GW${n}_ORDER — приоритет (1=основной, 2=резерв)" "${order_cur:-$n}")"
+    GW["${n}_INPUT_COST_PER_1M"]="$(ask "  GW${n}_INPUT_COST_PER_1M (USD, для статистики)" "${in_cur:-3}")"
+    GW["${n}_OUTPUT_COST_PER_1M"]="$(ask "  GW${n}_OUTPUT_COST_PER_1M (USD)" "${out_cur:-15}")"
 
-  case "${GW[${n}_PROTOCOL],,}" in
-    anthropic | openai) ;;
-    *) warn "неизвестный протокол '${GW[${n}_PROTOCOL]}', ожидается anthropic или openai" ;;
-  esac
-  if [ -n "${GW[${n}_BASE_URL]}" ] && [[ "${GW[${n}_BASE_URL]}" != http*://* ]]; then
-    warn "BASE_URL не похож на URL: ${GW[${n}_BASE_URL]}"
-  fi
-  gw_total=$((gw_total + 1))
-  n=$((n + 1))
-done
+    case "${GW[${n}_PROTOCOL],,}" in
+      anthropic | openai) ;;
+      *) warn "неизвестный протокол '${GW[${n}_PROTOCOL]}', ожидается anthropic или openai" ;;
+    esac
+    if [ -n "${GW[${n}_BASE_URL]}" ] && [[ "${GW[${n}_BASE_URL]}" != http*://* ]]; then
+      warn "BASE_URL не похож на URL: ${GW[${n}_BASE_URL]}"
+    fi
+    gw_total=$((gw_total + 1))
+    n=$((n + 1))
+  done
+fi
 
 # ------------------------------------------------------------ 4. применить
 section "Шаг 4/4. Применение"
@@ -302,6 +313,7 @@ done
 info "Запуск стека"
 ENV_FILE="$ENV_FILE" "$ROOT/scripts/up.sh"
 
+run_verify=0
 if [ "$has_gateway" -eq 1 ]; then
   info "Заливаю шлюзы в Postgres"
   ENV_FILE="$ENV_FILE" "$ROOT/scripts/seed_models.sh"
@@ -311,12 +323,22 @@ if [ "$has_gateway" -eq 1 ]; then
   if ! wait_for_proxy 240; then
     warn "litellm не ответил после перезапуска, смотрите: docker compose logs -f litellm"
   fi
+  run_verify=1
 elif [ "$gw_total" -gt 0 ]; then
   warn "шлюзы без BASE_URL/API_KEY пропущены: заполните их и запустите ./scripts/seed_models.sh"
+else
+  models_now="$(model_count)"
+  models_now="${models_now:-0}"
+  if [ "$models_now" -gt 0 ]; then
+    info "Шлюзы не настраивались; в БД уже $models_now модел(ей) — оставляю как есть"
+    run_verify=1
+  else
+    warn "шлюзы не настроены: заполните GW1_* в .env и запустите ./scripts/seed_models.sh либо добавьте модель в /ui"
+  fi
 fi
 
 verify_ok=0
-if [ "$has_gateway" -eq 1 ]; then
+if [ "$run_verify" -eq 1 ]; then
   echo
   info "Смоук-тесты"
   if ENV_FILE="$ENV_FILE" "$ROOT/scripts/verify.sh"; then
@@ -337,12 +359,18 @@ cat <<EOF
   Anthropic-вход:  ${api}/v1/messages
   OpenAI-вход:     ${api}/v1/chat/completions
   Админка:         ${api}/ui
-  Логин админки:   ${ui_user} / ${ui_pass}
+  Логин админки:   ${ui_user}
+  Пароль админки:  ${ui_pass}
   Мастер-ключ:     ${master}
 EOF
 if [ -n "$(env_value LITELLM_SALT_KEY)" ]; then
   cat <<EOF
   SALT-ключ:       ${salt}
+EOF
+fi
+if [ "$run_verify" -eq 0 ]; then
+  cat <<EOF
+  Модели:          не настроены (шлюзы пропущены) — см. пункт 0 ниже
 EOF
 fi
 cat <<EOF
@@ -356,6 +384,14 @@ cat <<EOF
   3) Бэкап (БД + .env): ./scripts/backup.sh
   4) Обновление одной командой: ./scripts/update.sh
 EOF
+if [ "$run_verify" -eq 0 ]; then
+  cat <<EOF
+  0) Шлюзы (upstream) не настроены — можно в любой момент:
+       ./scripts/setup.sh     # ответ 'y' на вопрос «Настроить шлюзы?»
+       или /ui → Models → Add Model
+     после этого: ./scripts/seed_models.sh && docker compose restart litellm
+EOF
+fi
 
 if [ "$verify_ok" -eq 1 ]; then
   info "Смоук-тесты пройдены"
