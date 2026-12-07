@@ -196,6 +196,27 @@ grep -q '^LLMPROXY_BIND=' .env || echo 'LLMPROXY_BIND=0.0.0.0' >> .env
 Дальше — два варианта: (A) TLS-прокси на сервере, на роутере пробрасывается только
 443 (рекомендуется), (B) проброс 4000 напрямую в доверенной сети.
 
+### Подпуть за Apache: https://example.ru/llm/
+
+Если порт 4000 проксируется Apache в подпуть `/llm`, в `.env` задайте
+`SERVER_ROOT_PATH=/llm` и перезапустите (`./scripts/up.sh`): иначе `/ui` отдаёт
+страницы со ссылками от корня и не открывается. Префикс прокси **не отрезает**
+(иначе `/llm/ui` даст 404). В `<VirtualHost *:443>` с готовым сертификатом:
+
+```apache
+RedirectMatch ^/llm$ /llm/
+ProxyPreserveHost On
+ProxyTimeout 600
+ProxyPass        /llm/ http://127.0.0.1:4000/llm/ retry=0 flushpackets=on
+ProxyPassReverse /llm/ http://127.0.0.1:4000/llm/
+RequestHeader set X-Forwarded-Proto "https"
+```
+
+Затем `sudo apache2ctl configtest && sudo systemctl reload apache2`; при этом
+`LLMPROXY_BIND=127.0.0.1`. Клиентам: base URL `https://example.ru/llm`, админка —
+`https://example.ru/llm/ui`. Модули `proxy`, `proxy_http`, `headers`, `ssl` включены
+командой `a2enmod`.
+
 Файрвол на самом сервере (Ubuntu):
 
 ```bash

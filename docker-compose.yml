@@ -32,6 +32,10 @@ services:
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
       UI_USERNAME: ${UI_USERNAME:-admin}
       UI_PASSWORD: ${UI_PASSWORD}
+      # Подпуть за обратным прокси (например /llm для https://host/llm/): чтобы /ui
+      # строил ссылки с префиксом. Префикс прокси НЕ отрезает (проверено: /llm/ui → 200,
+      # /ui → 404; API доступен и с префиксом, и без). Пусто — работа от корня.
+      SERVER_ROOT_PATH: ${SERVER_ROOT_PATH:-}
     ports:
       # LLMPROXY_BIND — адрес публикации на хосте: 127.0.0.1 (по умолчанию,
       # только локально/SSH-туннель). Для доступа из LAN или проброса порта
