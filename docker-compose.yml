@@ -33,7 +33,10 @@ services:
       UI_USERNAME: ${UI_USERNAME:-admin}
       UI_PASSWORD: ${UI_PASSWORD}
     ports:
-      - "127.0.0.1:${LLMPROXY_PORT:-4000}:4000"
+      # LLMPROXY_BIND — адрес публикации на хосте: 127.0.0.1 (по умолчанию,
+      # только локально/SSH-туннель). Для доступа из LAN или проброса порта
+      # на роутере — 0.0.0.0 (см. README → «Доступ снаружи»).
+      - "${LLMPROXY_BIND:-127.0.0.1}:${LLMPROXY_PORT:-4000}:4000"
     # Даёт контейнеру доступ к сервисам на хосте (например, к
     # tests/mock_upstream.py через host.docker.internal:8099).
     extra_hosts:

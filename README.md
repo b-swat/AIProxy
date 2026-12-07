@@ -170,15 +170,113 @@ curl -s http://127.0.0.1:4000/health/liveliness
 ### 7. Доступ снаружи (по желанию)
 
 По умолчанию порт слушает только `127.0.0.1`, для работы через SSH-туннель больше
-ничего не нужно. Если нужен прямой доступ — ставьте reverse proxy с TLS (Caddy/nginx)
-на тот же хост и не публикуйте 4000 напрямую:
+ничего не нужно. Прямой доступ публикуйте **только через TLS**: мастер-ключ,
+пароль `/ui` и ключи моделей идут в заголовках и теле запросов — по HTTP их видно
+любому, кто стоит на пути.
+
+Адрес публикации порта задаётся в `.env` (`LLMPROXY_BIND`), после правки —
+`./scripts/up.sh`:
+
+| `LLMPROXY_BIND` | Что получается |
+| --- | --- |
+| `127.0.0.1` (по умолчанию) | доступ только с самого сервера и через SSH-туннель |
+| `0.0.0.0` | доступ из LAN и через проброс порта; `127.0.0.1` тоже работает, скрипты не ломаются |
+| `200.0.0.100` | только конкретный интерфейс; `verify.sh`/`up.sh` перестанут видеть прокси на `127.0.0.1` |
+
+Дальше — два варианта: (A) TLS-прокси на сервере, на роутере пробрасывается только
+443 (рекомендуется), (B) проброс 4000 напрямую в доверенной сети.
+
+Файрвол на самом сервере (Ubuntu):
 
 ```bash
 sudo ufw default deny incoming
 sudo ufw allow OpenSSH
-sudo ufw allow 443/tcp
+sudo ufw allow 443/tcp          # для варианта B — 4000/tcp
 sudo ufw enable
 ```
+
+#### Вариант A (рекомендуется): Caddy на сервере, на роутере — 443
+
+`LLMPROXY_BIND` остаётся `127.0.0.1`, наружу смотрит только Caddy:
+
+```bash
+sudo apt-get install -y caddy
+```
+
+`/etc/caddy/Caddyfile` (домен должен указывать на внешний IP роутера; без домена —
+`tls internal` и доверие внутреннему CA на клиентах):
+
+```
+llm.example.com {
+    reverse_proxy 127.0.0.1:4000
+}
+```
+
+```bash
+sudo systemctl reload caddy
+sudo ufw allow 443/tcp
+```
+
+#### Вариант B: проброс 4000 напрямую
+
+В `.env`: `LLMPROXY_BIND=0.0.0.0`, затем `./scripts/up.sh` и `sudo ufw allow 4000/tcp`.
+Порт открыт в интернет без шифрования — только для доверенной сети или на время отладки.
+
+#### MikroTik (RouterOS) — собственно проброс на 200.0.0.100
+
+Перед изменениями включите Safe Mode (`Ctrl+X` в терминале WinBox) — если сессия
+оборвётся, RouterOS откатит правки. `ether1` ниже — ваш WAN-интерфейс, `200.0.0.0/24` —
+LAN-подсеть роутера, `dhcp1` — имя DHCP-сервера: сверьтесь с
+`/interface list member print`, `/ip address print`, `/ip dhcp-server print`.
+
+```rsc
+# 1) адрес сервера не должен меняться после перезагрузки
+/ip dhcp-server lease add address=200.0.0.100 mac-address=AA:BB:CC:DD:EE:FF server=dhcp1 comment="llmproxy"
+
+# 2) проброс: WAN tcp/443 -> 200.0.0.100:443   (для варианта B: 443 -> 4000)
+/ip firewall nat add chain=dstnat action=dst-nat protocol=tcp dst-port=443 in-interface=ether1 to-addresses=200.0.0.100 to-ports=443 comment="LLMProxy TLS"
+
+# 3) hairpin NAT: чтобы из LAN внешний адрес тоже открывался
+/ip firewall nat add chain=srcnat action=masquerade protocol=tcp src-address=200.0.0.0/24 dst-address=200.0.0.100 dst-port=443 comment="LLMProxy hairpin"
+
+# 4) разрешить forward к сервису (правило ставим до финального drop)
+/ip firewall filter add chain=forward action=accept protocol=tcp dst-address=200.0.0.100 dst-port=443 connection-nat-state=dstnat in-interface=ether1 comment="LLMProxy allow" place-before=[find where chain=forward action=drop]
+```
+
+Ограничить источники (рекомендуется — прокси не должен быть открыт «всему интернету»):
+
+```rsc
+/ip firewall address-list add list=llmproxy-allow address=203.0.113.10 comment="офис"
+/ip firewall address-list add list=llmproxy-allow address=198.51.100.0/24 comment="партнёры"
+/ip firewall nat set [find comment="LLMProxy TLS"] src-address-list=llmproxy-allow
+```
+
+Проверка:
+
+```rsc
+/ip firewall nat print stats          # у правил должны расти счётчики пакетов
+/tool torch interface=ether1 port=443 # видно, доходят ли пакеты до роутера
+```
+
+Снаружи: `curl -sS https://llm.example.com/health/liveliness` (вариант A) или
+`curl -sS http://<внешний-IP>:4000/health/liveliness` (вариант B). Если пакеты до
+роутера не доходят, а `/ip address print` показывает WAN-адрес из `100.64.0.0/10`
+или приватный — провайдер держит вас за CGNAT, входящий проброс невозможен: нужен
+публичный IP или VPN.
+
+#### Альтернатива: WireGuard вместо проброса
+
+Ничего не публикуем наружу, кроме одного UDP-порта; админка и API доступны только
+из туннеля (`200.0.0.100` — как обычно, только с VPN-клиентов):
+
+```rsc
+/interface wireguard add name=wg-llm listen-port=51820 private-key="<private-key>"
+/ip address add address=10.10.10.1/24 interface=wg-llm
+/interface wireguard peers add interface=wg-llm public-key="<public-key-клиента>" allowed-address=10.10.10.2/32
+/ip firewall filter add chain=input action=accept protocol=udp dst-port=51820 comment="WireGuard" place-before=[find where chain=input action=drop]
+```
+
+Для клиента: `AllowedIPs = 10.10.10.0/24, 200.0.0.0/24`, `Endpoint = <внешний-IP>:51820`.
 
 ### 8. Автозапуск после перезагрузки
 
@@ -432,8 +530,9 @@ curl -sS http://127.0.0.1:4000/key/generate \
    и выполните `docker compose restart litellm`.
 4. Клиентам выдавайте только **virtual keys** с ограниченным списком `models`.
    Мастер-ключ не покидает админку/скрипты.
-5. Прокси слушает `127.0.0.1` (порт `LLMPROXY_PORT`). Для внешнего доступа ставьте
-   reverse proxy с TLS (Caddy/nginx) и не публикуйте 4000 напрямую.
+5. Прокси слушает `127.0.0.1` (`LLMPROXY_BIND`, порт `LLMPROXY_PORT`). Для внешнего
+   доступа — reverse proxy с TLS (Caddy/nginx) и проброс на роутере только 443;
+   не публикуйте 4000 в интернет (см. шаг 7 «Доступ снаружи»).
 6. `.env` — `chmod 600`, не в git. `LITELLM_SALT_KEY` — часть бэкапа: без него
    `api_key` моделей в Postgres не расшифруются.
 7. Ключи провайдеров можно хранить не в `.env`, а вводить в UI — они шифруются
@@ -566,6 +665,7 @@ GW1_NAME=claude-main GW1_MODEL=claude-sonnet-4-5 GW1_PROTOCOL=anthropic \
 | Модели «пропали» после перезапуска | потерян том `pgdata` (например `docker compose down -v`) — восстановите из `./scripts/backup.sh` |
 | Ошибка расшифровки api_key в UI/логах | изменился `LITELLM_SALT_KEY` — верните прежнее значение из бэкапа `.env` |
 | Порт занят | поменяйте `LLMPROXY_PORT` в `.env` и `./scripts/up.sh` |
+| Проброс с роутера не работает | контейнер слушает только loopback: поставьте `LLMPROXY_BIND=0.0.0.0` в `.env` и `./scripts/up.sh`; проверьте `ss -ltnp \| grep 4000` на сервере, `sudo ufw status`, что WAN-адрес роутера публичный (не CGNAT) и что фильтр forward пропускает порт |
 | Скрипт/мастер «не видит» значения из `.env` | переменные (`GW1_*`, `LITELLM_*`, `UI_*`) уже экспортированы в текущей сессии и важнее файла: `env \| grep GW1_`, затем `unset` их или откройте новый терминал |
 | `update.sh`: «не удалось скачать образ» | тег указан неверно или нет сети; `.env` не меняется, стек остаётся на прежней версии |
 

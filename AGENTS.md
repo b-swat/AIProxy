@@ -79,6 +79,9 @@ legacy/                 архив, не трогать
 - В user-режиме (`--user`) из юнита обязательно убирать `User=`/`Group=` (иначе
   `status=216/GROUP`), `Requires=docker.service` и `WantedBy=multi-user.target` —
   менять на `WantedBy=default.target`; автозапуск без входа требует `enable-linger`.
+- Адрес публикации порта — `LLMPROXY_BIND` (по умолчанию `127.0.0.1`). `lib.sh`
+  проверяет прокси на `127.0.0.1`, поэтому для LAN/проброса использовать `0.0.0.0`,
+  а не конкретный LAN-IP (иначе `verify.sh` и `wait_for_proxy` не видят стек).
 
 ## Роутинг и failover (проверено на живом стеке)
 
