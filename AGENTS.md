@@ -28,7 +28,9 @@ litellm/config.yaml     cache, router_settings, general_settings
 .env.example            шаблон окружения (GW1_..GW9_ — описаны там же)
 scripts/lib.sh          общие функции (load_env, compose, wait_for_proxy)
 scripts/install.sh      установка docker compose (apt или user-plugin)
+scripts/setup.sh        интерактивный мастер: секреты, шлюзы, запуск, seed, verify
 scripts/up.sh           генерация .env + запуск + ожидание готовности
+scripts/update.sh       обновление одной командой (бэкап, тег, автооткат)
 scripts/seed_models.sh  upsert моделей из GW<N>_* через /model/new|/model/update
 scripts/models.sh       печать моделей из /model/info
 scripts/verify.sh       смоук-тесты (13 проверок)
@@ -51,6 +53,14 @@ legacy/                 архив, не трогать
 - Все скрипты идемпотентны: повторный запуск не должен ломать состояние.
 - `load_env` не перетирает переменные, уже заданные в окружении — на этом построены
   разовые переопределения (`GW1_BASE_URL=http://... ./scripts/seed_models.sh`).
+  Обратная сторона: переменные `GW<N>_*`, `LITELLM_*`, `UI_*`, экспортированные в текущей
+  сессии, важнее `.env`. Если поведение «не как в .env» — проверьте `env | grep GW1_`.
+- В интерактивных скриптах дочерние процессы не должны читать stdin:
+  `docker compose exec` вызывать с `</dev/null`, иначе он съедает ответы пользователя
+  (проверено на `setup.sh` → `model_count`).
+- Скрипты, меняющие `.env`, пишут значение только после успешной проверки: `update.sh`
+  сначала качает образ, и потом меняет `LITELLM_IMAGE_TAG` — неудачный pull не оставляет
+  битый тег.
 - `config.yaml` — минимальный; новые настройки добавлять с комментарием, зачем нужны.
 - Кэш: `ttl` берётся из `os.environ/CACHE_TTL`; namespace `llmproxy`.
 
@@ -83,6 +93,18 @@ shellcheck scripts/*.sh           # если установлен
 ./scripts/seed_models.sh
 ./scripts/verify.sh               # должен быть 0 FAIL
 ```
+
+Мастер настройки без TTY (подставить ответы через пайп; пустая строка = значение
+по умолчанию, `n` — отказ от генерации/резерва):
+
+```bash
+printf '%s\n' '' '' '' n '' '' n '' n n '' '' '' '' '' '' '' '' n | ./scripts/setup.sh
+```
+
+Скрипт обновления проверяется без реальной смены версии: `./scripts/update.sh
+--skip-verify` (образ уже локально) и заведомо битым тегом
+`./scripts/update.sh --tag v0.0.0-nonexistent --no-backup` — `.env` должен остаться
+неизменным.
 
 Без реальных ключей проверять через `tests/mock_upstream.py` +
 `GW1_BASE_URL=http://host.docker.internal:8099` (см. README → «Проверка без реальных трат»).
