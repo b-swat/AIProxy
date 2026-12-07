@@ -82,7 +82,13 @@ legacy/                 архив, не трогать
 - Адрес публикации порта — `LLMPROXY_BIND` (по умолчанию `127.0.0.1`). `lib.sh`
   проверяет прокси на `127.0.0.1`, поэтому для LAN/проброса использовать `0.0.0.0`,
   а не конкретный LAN-IP (иначе `verify.sh` и `wait_for_proxy` не видят стек).
-- `verify.sh` различает «ещё не настроено» и «сломано» через `gateways_configured`
+- `install_service.sh --user` проверяет группы **менеджера** `systemd --user`
+  (`/proc/<pid>/status` → `Groups`), а не только shell: после `usermod -aG docker`
+  менеджер держит старый набор групп, и юнит падает с `permission denied ...
+  /var/run/docker.sock`. Лечение — `sudo systemctl restart user@$(id -u).service`
+  (сессия оборвётся) или reboot; скрипт в этом случае отказывается ставить юнит.
+  Для тестов проверки доступен `SYSTEMD_USER_PID=<pid>`.
+
   (`lib.sh`): шлюз считается настроенным только при заполненной паре
   `GW<N>_BASE_URL` + `GW<N>_API_KEY` (дефолтный BASE_URL в `.env.example` с пустым
   ключом — не настройка). Пустой `/v1/models` без такой пары — `[SKIP]` и код 0,

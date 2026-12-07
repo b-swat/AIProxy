@@ -667,6 +667,7 @@ GW1_NAME=claude-main GW1_MODEL=claude-sonnet-4-5 GW1_PROTOCOL=anthropic \
 | Симптом | Что делать |
 |---|---|
 | `up.sh`: «стек не поднялся» | `docker compose ps`, `docker compose logs --tail 100 litellm` |
+| `install_service.sh --user`: `permission denied ... /var/run/docker.sock`, хотя `docker compose` из shell работает | менеджер `systemd --user` держит группы, которые были при его старте (до `usermod -aG docker`). Перезапустите менеджер: `sudo systemctl restart user@$(id -u).service` (сессия оборвётся, контейнеры не затрагиваются), войдите заново и повторите установку. Альтернативы: `sudo loginctl terminate-user $USER` + вход или reboot. Скрипт проверяет это сам и не ставит заведомо нерабочий юнит |
 | `curl localhost:4000` отвечает, `curl <LAN-IP>:4000` — нет | контейнер опубликован только на loopback: в `.env` `LLMPROXY_BIND=127.0.0.1` (дефолт). Поставьте `LLMPROXY_BIND=0.0.0.0` и выполните `./scripts/up.sh`; проверка — `ss -ltn \| grep 4000` должен показать `0.0.0.0:4000`, а `docker compose ps` — `0.0.0.0:4000->4000/tcp`. Это же нужно для проброса порта на роутере |
 | `/v1/models` пуст | если в `verify.sh` это `[FAIL]` — пара `GW<N>_BASE_URL`+`GW<N>_API_KEY` заполнена, а модели не залиты: `./scripts/seed_models.sh` или UI → Add Model. Если `[SKIP]` — шлюзы ещё не настраивались, это не ошибка |
 | 401 на запросы | используете мастер-ключ вместо virtual key или наоборот; для `/v1/messages` ключ передаётся как `x-api-key` или `Authorization: Bearer` |

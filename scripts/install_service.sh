@@ -20,6 +20,7 @@ MODE="system"
 do_start=1
 do_uninstall=0
 dry_run=0
+orig_args="$*"
 
 usage() {
   sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -100,6 +101,30 @@ render_unit() {
   fi
 }
 
+# Менеджер systemd --user запускается при первом входе (или при enable-linger) и
+# держит набор групп, который был в /etc/group в тот момент. Если docker выдали
+# позже (usermod -aG docker), в shell docker работает, а юнит падает с
+# «permission denied ... /var/run/docker.sock». Проверяем именно менеджер.
+MANAGER_PID="${SYSTEMD_USER_PID:-}"
+manager_lacks_docker_group() {
+  local pid status groups docker_gid
+  pid="$MANAGER_PID"
+  if [ -z "$pid" ]; then
+    pid="$(pgrep -x systemd -u "$RUN_USER" 2>/dev/null | head -n 1)"
+  fi
+  [ -n "$pid" ] || return 1
+  status="/proc/$pid/status"
+  # нет доступа к /proc (чужой пользователь, hidepid) — не блокируем установку
+  grep -q '^Groups:' "$status" 2>/dev/null || return 1
+  docker_gid="$(getent group docker | cut -d: -f3)"
+  [ -n "$docker_gid" ] || return 1
+  groups="$(sed -n 's/^Groups:[[:space:]]*//p' "$status" 2>/dev/null)"
+  case " ${groups:-} " in
+    *" $docker_gid "*) return 1 ;;
+  esac
+  return 0
+}
+
 # --------------------------------------------------------------- проверки стека
 compose_available || die "не найден docker compose. Запустите ./scripts/install.sh"
 [ -f "$ENV_FILE" ] || die "нет $ENV_FILE — сначала ./scripts/setup.sh"
@@ -107,6 +132,22 @@ case " $(id -nG "$RUN_USER") " in
   *" docker "*) ;;
   *) warn "пользователь $RUN_USER не в группе docker — сервис не сможет управлять контейнерами: sudo usermod -aG docker $RUN_USER" ;;
 esac
+
+if [ "$MODE" = "user" ] && [ "$do_uninstall" -eq 0 ] && manager_lacks_docker_group; then
+  run_uid="$(id -u "$RUN_USER")"
+  warn "менеджер systemd --user (pid ${MANAGER_PID:-$(pgrep -x systemd -u "$RUN_USER" | head -n 1)}) запущен без группы docker"
+  cat <<EOF
+  Группа docker для $RUN_USER есть, но менеджер стартовал раньше, чем её выдали,
+  поэтому юнит получил бы «permission denied ... /var/run/docker.sock».
+  Перезапустите менеджер, чтобы он перечитал группы (текущая сессия оборвётся —
+  это ожидаемо, работающий стек не затрагивается):
+    sudo systemctl restart user@${run_uid}.service
+  Затем войдите снова и повторите:
+    $0${orig_args:+ $orig_args}
+  Альтернативы: sudo loginctl terminate-user $RUN_USER и вход заново, либо reboot.
+EOF
+  [ "$dry_run" -eq 1 ] || die "юнит не установлен: systemd --user запущен без группы docker (рецепт выше)"
+fi
 
 # ------------------------------------------------------------------ dry-run
 if [ "$dry_run" -eq 1 ]; then
